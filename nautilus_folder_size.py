@@ -1,8 +1,10 @@
 """Nautilus extension: display real disk usage (folder size) in a custom column.
 
 Compatible with GNOME Files (Nautilus) 4.0 / 4.1 via nautilus-python.
-Uses ``du -s -x -B1`` asynchronously in a bounded thread pool so the UI never
-blocks, with TTL caching, cancellation support, and a context-menu refresh.
+Uses ``du -s -x -B1`` asynchronously in a bounded thread pool and notifies
+Nautilus via ``file_info.invalidate_extension_info()`` (avoiding the
+``OperationHandle`` / ``update_file_info_full`` bug in nautilus-python 4.2 +
+Nautilus 51).
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import os
 import subprocess
 import threading
 import time
-from typing import Any
 
 import gi
 
@@ -40,8 +41,8 @@ COLUMN_DESCRIPTION = "Dimensione reale su disco di cartelle e file"
 
 CACHE_TTL_SEC = 60.0
 CACHE_MAX_ENTRIES = 2000
-DEFAULT_TIMEOUT_SEC = 4.0
-MANUAL_TIMEOUT_SEC = 15.0
+DEFAULT_TIMEOUT_SEC = 8.0
+MANUAL_TIMEOUT_SEC = 20.0
 MAX_WORKERS = min(4, os.cpu_count() or 2)
 
 SKIP_PREFIXES = ("/proc", "/sys", "/dev", "/run")
@@ -97,54 +98,12 @@ class CacheEntry:
     mtime_ns: int
 
 
-class _CancelToken:
-    """Thread-safe cancellation token tied to an optional running subprocess."""
-
-    def __init__(self) -> None:
-        self._event = threading.Event()
-        self._lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-
-    def is_cancelled(self) -> bool:
-        return self._event.is_set()
-
-    def attach_process(self, proc: subprocess.Popen[bytes]) -> bool:
-        """Attach subprocess; immediately kill it if already cancelled."""
-        with self._lock:
-            if self._event.is_set():
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                return False
-            self._proc = proc
-            return True
-
-    def detach_process(self) -> None:
-        with self._lock:
-            self._proc = None
-
-    def cancel(self) -> None:
-        with self._lock:
-            self._event.set()
-            proc = self._proc
-        if proc is not None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-
-
 def compute_folder_size_label(
     path: str,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
-    cancel_token: _CancelToken | None = None,
-) -> str | None:
-    """Run ``du -s -x -B1`` on ``path`` and return a formatted label, or None if cancelled."""
-    if cancel_token is not None and cancel_token.is_cancelled():
-        return None
-
-    # Append trailing slash so symlinks pointing to directories are dereferenced at the root only.
+) -> str:
+    """Run ``du -s -x -B1`` recursively on ``path`` and return a formatted label."""
+    # Trailing slash dereferences a root symlink-to-dir without following nested symlinks.
     target = os.path.join(path, "")
     cmd = ["du", "-s", "-x", "-B1", "--", target]
 
@@ -158,22 +117,12 @@ def compute_folder_size_label(
         LOG.debug("Failed to launch du for %s: %s", path, exc)
         return "—"
 
-    if cancel_token is not None and not cancel_token.attach_process(proc):
-        proc.wait()
-        return None
-
     try:
         stdout, _ = proc.communicate(timeout=timeout_sec)
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
         return "… (timeout)"
-    finally:
-        if cancel_token is not None:
-            cancel_token.detach_process()
-
-    if cancel_token is not None and cancel_token.is_cancelled():
-        return None
 
     if not stdout:
         return "—"
@@ -249,8 +198,8 @@ class FolderSizeExtension(
             max_workers=MAX_WORKERS,
             thread_name_prefix="nautilus-folder-size",
         )
-        self._pending_lock = threading.Lock()
-        self._pending: dict[Any, _CancelToken] = {}
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, list[Nautilus.FileInfo]] = {}
         self._manual_refresh_paths: set[str] = set()
 
     # -- ColumnProvider -----------------------------------------------------
@@ -267,112 +216,65 @@ class FolderSizeExtension(
 
     # -- InfoProvider -------------------------------------------------------
 
-    def update_file_info_full(
-        self,
-        provider: Nautilus.InfoProvider,
-        handle: Any,
-        closure: Any,
-        file_info: Nautilus.FileInfo,
-    ) -> Nautilus.OperationResult:
+    def update_file_info(self, file_info: Nautilus.FileInfo) -> None:
         if file_info.get_uri_scheme() != "file":
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, "—")
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         location = file_info.get_location()
         path = location.get_path() if location is not None else None
         if not path:
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, "—")
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         if not file_info.is_directory():
             size_bytes = get_file_disk_size(path)
             label = format_size(size_bytes) if size_bytes is not None else "—"
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, label)
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         if is_skipped_path(path):
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, "—")
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         try:
             mtime_ns = os.stat(path).st_mtime_ns
         except OSError:
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, "—")
-            return Nautilus.OperationResult.COMPLETE
+            return
 
         cached = self._cache.get(path, mtime_ns)
         if cached is not None:
             file_info.add_string_attribute(COLUMN_ATTRIBUTE, cached)
-            return Nautilus.OperationResult.COMPLETE
+            return
 
-        token = _CancelToken()
-        with self._pending_lock:
-            self._pending[handle] = token
+        file_info.add_string_attribute(COLUMN_ATTRIBUTE, "…")
+
+        with self._lock:
+            waiters = self._in_flight.get(path)
+            if waiters is not None:
+                waiters.append(file_info)
+                return
+            self._in_flight[path] = [file_info]
             is_manual = path in self._manual_refresh_paths
             self._manual_refresh_paths.discard(path)
 
         timeout_sec = MANUAL_TIMEOUT_SEC if is_manual else DEFAULT_TIMEOUT_SEC
-        file_info.add_string_attribute(COLUMN_ATTRIBUTE, "…")
+        self._executor.submit(self._worker, path, mtime_ns, timeout_sec)
 
-        self._executor.submit(
-            self._worker,
-            provider,
-            handle,
-            closure,
-            file_info,
-            path,
-            mtime_ns,
-            timeout_sec,
-            token,
-        )
-        return Nautilus.OperationResult.IN_PROGRESS
-
-    def cancel_update(self, provider: Nautilus.InfoProvider, handle: Any) -> None:
-        with self._pending_lock:
-            token = self._pending.pop(handle, None)
-        if token is not None:
-            token.cancel()
-
-    def _worker(
-        self,
-        provider: Nautilus.InfoProvider,
-        handle: Any,
-        closure: Any,
-        file_info: Nautilus.FileInfo,
-        path: str,
-        mtime_ns: int,
-        timeout_sec: float,
-        token: _CancelToken,
-    ) -> None:
-        label = compute_folder_size_label(path, timeout_sec=timeout_sec, cancel_token=token)
-        if label is None or token.is_cancelled():
-            return
-
+    def _worker(self, path: str, mtime_ns: int, timeout_sec: float) -> None:
+        label = compute_folder_size_label(path, timeout_sec=timeout_sec)
         self._cache.set(path, label, mtime_ns)
-        GLib.idle_add(self._finish_on_main_thread, provider, handle, closure, file_info, label, token)
 
-    def _finish_on_main_thread(
-        self,
-        provider: Nautilus.InfoProvider,
-        handle: Any,
-        closure: Any,
-        file_info: Nautilus.FileInfo,
-        label: str,
-        token: _CancelToken,
-    ) -> bool:
-        with self._pending_lock:
-            active_token = self._pending.pop(handle, None)
+        with self._lock:
+            waiters = self._in_flight.pop(path, [])
 
-        if active_token is None or token.is_cancelled():
-            return False
+        if waiters:
+            GLib.idle_add(self._notify_on_main_thread, waiters)
 
-        file_info.add_string_attribute(COLUMN_ATTRIBUTE, label)
-        Nautilus.info_provider_update_complete_invoke(
-            closure,
-            provider,
-            handle,
-            Nautilus.OperationResult.COMPLETE,
-        )
+    def _notify_on_main_thread(self, waiters: list[Nautilus.FileInfo]) -> bool:
+        for file_info in waiters:
+            file_info.invalidate_extension_info()
         return False
 
     # -- MenuProvider -------------------------------------------------------
@@ -416,7 +318,7 @@ class FolderSizeExtension(
             path = location.get_path() if location is not None else None
             if path:
                 self._cache.invalidate(path)
-                with self._pending_lock:
+                with self._lock:
                     self._manual_refresh_paths.add(path)
             file_info.invalidate_extension_info()
 

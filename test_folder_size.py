@@ -37,9 +37,11 @@ class TestPathFilters(unittest.TestCase):
 
 
 class TestDiskCalculation(unittest.TestCase):
-    def test_folder_and_file_disk_size(self) -> None:
+    def test_nested_folder_and_file_disk_size(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            fpath = os.path.join(tmp, "sample.bin")
+            deep_dir = os.path.join(tmp, "a", "b", "c", "d", "e", "f")
+            os.makedirs(deep_dir)
+            fpath = os.path.join(deep_dir, "sample.bin")
             with open(fpath, "wb") as fh:
                 fh.write(b"A" * 64_000)
 
@@ -49,15 +51,7 @@ class TestDiskCalculation(unittest.TestCase):
             self.assertGreaterEqual(file_size, 64_000)
 
             label = nfs.compute_folder_size_label(tmp, timeout_sec=5.0)
-            self.assertIsNotNone(label)
-            assert label is not None
             self.assertIn("KB", label)
-
-    def test_cancelled_token_returns_none(self) -> None:
-        token = nfs._CancelToken()
-        token.cancel()
-        with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(nfs.compute_folder_size_label(tmp, cancel_token=token))
 
 
 class TestCache(unittest.TestCase):

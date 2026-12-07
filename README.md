@@ -23,8 +23,13 @@ nautilus -q
 ## Attivazione della colonna in Nautilus
 
 1. Apri **File** (Nautilus) in **Vista elenco**.
-2. Fai clic destro sulla barra delle intestazioni delle colonne (es. su *Nome* o *Dimensione*).
-3. Seleziona **Dimensione reale** (e, se preferisci, deseleziona la colonna nativa *Dimensione*).
+2. Nella barra in alto a destra, clicca sulla freccia **`▾`** accanto al pulsante di cambio vista (elenco/griglia).
+3. Seleziona **Colonne visibili...**.
+4. Attiva **Dimensione reale** (e, se preferisci, disattiva la colonna nativa *Dimensione*).
+5. *(Alternativa da terminale)*:
+   ```bash
+   gsettings set org.gnome.nautilus.list-view default-visible-columns "['name', 'FolderSize::size', 'type', 'date_modified']"
+   ```
 
 > **Opzionale (Vista icone):** in *Preferenze → Didascalie della vista icone*, puoi selezionare **Dimensione reale** per mostrarla sotto le icone.
 

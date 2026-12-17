@@ -7,7 +7,7 @@ Estensione Python per **GNOME Files (Nautilus 4.0 / 4.1)** che aggiunge la colon
 - Calcolo asincrono in background tramite `du -s -x -B1` (non blocca l'interfaccia di Nautilus).
 - Formato leggibile in unità SI (`B`, `KB`, `MB`, `GB`, `TB`).
 - Cache in memoria (TTL 60 s, invalidata automaticamente al cambio di `mtime`).
-- Protezione da blocchi: timeout di 4 s per cartella (15 s su richiesta manuale) ed esclusione dei percorsi virtuali (`/proc`, `/sys`, `/dev`, `/run`) e di rete.
+- Protezione da blocchi: coda con priorità (ricalcoli manuali e cartelle visibili prima delle cartelle nascoste), timeout di 60 s per cartella (180 s su richiesta manuale, con cache breve di 10 s in caso di timeout) ed esclusione dei percorsi virtuali (`/proc`, `/sys`, `/dev`, `/run`) e di rete.
 - Voce nel menu contestuale **Ricalcola dimensione** per aggiornare singole cartelle o l'intera vista.
 
 ## Installazione

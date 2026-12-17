@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 
 import nautilus_folder_size as nfs
@@ -66,6 +67,22 @@ class TestCache(unittest.TestCase):
         cache.invalidate_prefix("/a")
         self.assertIsNone(cache.get("/a", 100))
         self.assertIsNone(cache.get("/a/sub", 100))
+
+    def test_custom_short_ttl_for_timeout(self) -> None:
+        cache = nfs._SizeCache(max_entries=10, ttl_sec=60.0)
+        cache.set("/slow", nfs.TIMEOUT_LABEL, 100, ttl_sec=0.05)
+        self.assertEqual(cache.get("/slow", 100), nfs.TIMEOUT_LABEL)
+        time.sleep(0.08)
+        self.assertIsNone(cache.get("/slow", 100))
+
+
+class TestPriority(unittest.TestCase):
+    def test_priority_ordering(self) -> None:
+        manual = nfs.get_task_priority("/home/user/.cache", is_manual=True)
+        visible = nfs.get_task_priority("/home/user/Progetti", is_manual=False)
+        hidden = nfs.get_task_priority("/home/user/.local", is_manual=False)
+        self.assertLess(manual, visible)
+        self.assertLess(visible, hidden)
 
 
 class TestExtensionInstantiation(unittest.TestCase):

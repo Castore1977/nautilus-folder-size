@@ -10,13 +10,15 @@ Nautilus 51).
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import itertools
 import logging
 import os
+import queue
 import subprocess
 import threading
 import time
+from typing import Any, Callable
 
 import gi
 
@@ -40,10 +42,12 @@ COLUMN_LABEL = "Dimensione reale"
 COLUMN_DESCRIPTION = "Dimensione reale su disco di cartelle e file"
 
 CACHE_TTL_SEC = 60.0
+TIMEOUT_CACHE_TTL_SEC = 10.0
 CACHE_MAX_ENTRIES = 2000
-DEFAULT_TIMEOUT_SEC = 8.0
-MANUAL_TIMEOUT_SEC = 20.0
+DEFAULT_TIMEOUT_SEC = 60.0
+MANUAL_TIMEOUT_SEC = 180.0
 MAX_WORKERS = min(4, os.cpu_count() or 2)
+TIMEOUT_LABEL = "… (timeout)"
 
 SKIP_PREFIXES = ("/proc", "/sys", "/dev", "/run")
 
@@ -94,8 +98,50 @@ def get_file_disk_size(path: str) -> int | None:
 @dataclass(frozen=True)
 class CacheEntry:
     label: str
-    timestamp: float
+    expires_at: float
     mtime_ns: int
+
+
+def get_task_priority(path: str, is_manual: bool = False) -> int:
+    """Return scheduling priority (lower runs first): manual < visible < hidden."""
+    if is_manual:
+        return 0
+    name = os.path.basename(os.path.normpath(path))
+    if name.startswith("."):
+        return 2
+    return 1
+
+
+class _PriorityWorkerPool:
+    """Bounded daemon thread pool executing tasks in priority order."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "worker") -> None:
+        self._queue: queue.PriorityQueue[tuple[int, int, Callable[..., Any], tuple[Any, ...]]] = (
+            queue.PriorityQueue()
+        )
+        self._counter = itertools.count()
+        self._threads: list[threading.Thread] = []
+        for idx in range(max(1, max_workers)):
+            thread = threading.Thread(
+                target=self._run,
+                name=f"{thread_name_prefix}-{idx}",
+                daemon=True,
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def submit(self, priority: int, fn: Callable[..., Any], *args: Any) -> None:
+        self._queue.put((priority, next(self._counter), fn, args))
+
+    def _run(self) -> None:
+        while True:
+            _priority, _seq, fn, args = self._queue.get()
+            try:
+                fn(*args)
+            except Exception:
+                LOG.exception("Unhandled error in folder size worker")
+            finally:
+                self._queue.task_done()
 
 
 def compute_folder_size_label(
@@ -122,7 +168,7 @@ def compute_folder_size_label(
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
-        return "… (timeout)"
+        return TIMEOUT_LABEL
 
     if not stdout:
         return "—"
@@ -154,16 +200,23 @@ class _SizeCache:
             entry = self._data.get(path)
             if entry is None:
                 return None
-            if (now - entry.timestamp) > self._ttl_sec or entry.mtime_ns != mtime_ns:
+            if now > entry.expires_at or entry.mtime_ns != mtime_ns:
                 del self._data[path]
                 return None
             self._data.move_to_end(path)
             return entry.label
 
-    def set(self, path: str, label: str, mtime_ns: int) -> None:
-        now = time.monotonic()
+    def set(
+        self,
+        path: str,
+        label: str,
+        mtime_ns: int,
+        ttl_sec: float | None = None,
+    ) -> None:
+        ttl = self._ttl_sec if ttl_sec is None else ttl_sec
+        expires_at = time.monotonic() + ttl
         with self._lock:
-            self._data[path] = CacheEntry(label=label, timestamp=now, mtime_ns=mtime_ns)
+            self._data[path] = CacheEntry(label=label, expires_at=expires_at, mtime_ns=mtime_ns)
             self._data.move_to_end(path)
             while len(self._data) > self._max_entries:
                 self._data.popitem(last=False)
@@ -194,7 +247,7 @@ class FolderSizeExtension(
     def __init__(self) -> None:
         super().__init__()
         self._cache = _SizeCache()
-        self._executor = ThreadPoolExecutor(
+        self._executor = _PriorityWorkerPool(
             max_workers=MAX_WORKERS,
             thread_name_prefix="nautilus-folder-size",
         )
@@ -260,11 +313,13 @@ class FolderSizeExtension(
             self._manual_refresh_paths.discard(path)
 
         timeout_sec = MANUAL_TIMEOUT_SEC if is_manual else DEFAULT_TIMEOUT_SEC
-        self._executor.submit(self._worker, path, mtime_ns, timeout_sec)
+        priority = get_task_priority(path, is_manual=is_manual)
+        self._executor.submit(priority, self._worker, path, mtime_ns, timeout_sec)
 
     def _worker(self, path: str, mtime_ns: int, timeout_sec: float) -> None:
         label = compute_folder_size_label(path, timeout_sec=timeout_sec)
-        self._cache.set(path, label, mtime_ns)
+        ttl_sec = TIMEOUT_CACHE_TTL_SEC if label == TIMEOUT_LABEL else CACHE_TTL_SEC
+        self._cache.set(path, label, mtime_ns, ttl_sec=ttl_sec)
 
         with self._lock:
             waiters = self._in_flight.pop(path, [])

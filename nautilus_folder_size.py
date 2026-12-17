@@ -1,29 +1,28 @@
 """Nautilus extension: display real disk usage (folder size) in a custom column.
 
 Compatible with GNOME Files (Nautilus) 4.0 / 4.1 via nautilus-python.
-Uses ``du -s -x -B1`` asynchronously in a bounded thread pool and notifies
-Nautilus via ``file_info.invalidate_extension_info()`` (avoiding the
-``OperationHandle`` / ``update_file_info_full`` bug in nautilus-python 4.2 +
-Nautilus 51).
+Uses ``du -s -x -B1`` asynchronously via ``Gio.Subprocess`` on the GLib main
+loop (avoiding Python background threads that starve on the GIL while Nautilus
+idles in GTK/GLib, and avoiding the ``OperationHandle`` / ``update_file_info_full``
+bug in nautilus-python 4.2 + Nautilus 51).
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import heapq
 import itertools
 import logging
 import os
-import queue
 import subprocess
-import threading
 import time
-from typing import Any, Callable
 
 import gi
 
 gi.require_version("GLib", "2.0")
 gi.require_version("GObject", "2.0")
+gi.require_version("Gio", "2.0")
 
 for _nautilus_ver in ("4.1", "4.0"):
     try:
@@ -32,7 +31,7 @@ for _nautilus_ver in ("4.1", "4.0"):
     except ValueError:
         continue
 
-from gi.repository import GLib, GObject, Nautilus  # noqa: E402
+from gi.repository import Gio, GLib, GObject, Nautilus  # noqa: E402
 
 LOG = logging.getLogger("nautilus.folder_size")
 
@@ -95,13 +94,6 @@ def get_file_disk_size(path: str) -> int | None:
     return blocks_bytes
 
 
-@dataclass(frozen=True)
-class CacheEntry:
-    label: str
-    expires_at: float
-    mtime_ns: int
-
-
 def get_task_priority(path: str, is_manual: bool = False) -> int:
     """Return scheduling priority (lower runs first): manual < visible < hidden."""
     if is_manual:
@@ -112,47 +104,36 @@ def get_task_priority(path: str, is_manual: bool = False) -> int:
     return 1
 
 
-class _PriorityWorkerPool:
-    """Bounded daemon thread pool executing tasks in priority order."""
+def build_du_command(path: str) -> list[str]:
+    """Build the ``du`` command for ``path``."""
+    # Trailing slash dereferences a root symlink-to-dir without following nested symlinks.
+    target = os.path.join(path, "")
+    return ["du", "-s", "-x", "-B1", "--", target]
 
-    def __init__(self, max_workers: int, thread_name_prefix: str = "worker") -> None:
-        self._queue: queue.PriorityQueue[tuple[int, int, Callable[..., Any], tuple[Any, ...]]] = (
-            queue.PriorityQueue()
-        )
-        self._counter = itertools.count()
-        self._threads: list[threading.Thread] = []
-        for idx in range(max(1, max_workers)):
-            thread = threading.Thread(
-                target=self._run,
-                name=f"{thread_name_prefix}-{idx}",
-                daemon=True,
-            )
-            thread.start()
-            self._threads.append(thread)
 
-    def submit(self, priority: int, fn: Callable[..., Any], *args: Any) -> None:
-        self._queue.put((priority, next(self._counter), fn, args))
+def parse_du_output(stdout: bytes, returncode: int) -> str:
+    """Parse ``du -s -x -B1`` output into a formatted size label."""
+    if not stdout:
+        return "—"
 
-    def _run(self) -> None:
-        while True:
-            _priority, _seq, fn, args = self._queue.get()
-            try:
-                fn(*args)
-            except Exception:
-                LOG.exception("Unhandled error in folder size worker")
-            finally:
-                self._queue.task_done()
+    first_field = stdout.split(b"\t", 1)[0].strip()
+    try:
+        size_bytes = int(first_field)
+    except ValueError:
+        return "—"
+
+    formatted = format_size(size_bytes)
+    if returncode != 0:
+        return f"~{formatted}"
+    return formatted
 
 
 def compute_folder_size_label(
     path: str,
     timeout_sec: float = DEFAULT_TIMEOUT_SEC,
 ) -> str:
-    """Run ``du -s -x -B1`` recursively on ``path`` and return a formatted label."""
-    # Trailing slash dereferences a root symlink-to-dir without following nested symlinks.
-    target = os.path.join(path, "")
-    cmd = ["du", "-s", "-x", "-B1", "--", target]
-
+    """Run ``du -s -x -B1`` synchronously on ``path`` and return a formatted label."""
+    cmd = build_du_command(path)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -170,41 +151,43 @@ def compute_folder_size_label(
         proc.wait()
         return TIMEOUT_LABEL
 
-    if not stdout:
-        return "—"
+    return parse_du_output(stdout, proc.returncode)
 
-    first_field = stdout.split(b"\t", 1)[0].strip()
-    try:
-        size_bytes = int(first_field)
-    except ValueError:
-        return "—"
 
-    formatted = format_size(size_bytes)
-    if proc.returncode != 0:
-        return f"~{formatted}"
-    return formatted
+@dataclass(frozen=True)
+class CacheEntry:
+    label: str
+    expires_at: float
+    mtime_ns: int
+
+
+@dataclass
+class _SubprocessState:
+    path: str
+    mtime_ns: int
+    cancellable: Gio.Cancellable
+    timeout_id: int = 0
+    timed_out: bool = False
 
 
 class _SizeCache:
-    """Thread-safe bounded LRU + TTL cache keyed by directory path."""
+    """Bounded LRU + TTL cache keyed by directory path."""
 
     def __init__(self, max_entries: int = CACHE_MAX_ENTRIES, ttl_sec: float = CACHE_TTL_SEC) -> None:
         self._max_entries = max_entries
         self._ttl_sec = ttl_sec
-        self._lock = threading.Lock()
         self._data: OrderedDict[str, CacheEntry] = OrderedDict()
 
     def get(self, path: str, mtime_ns: int) -> str | None:
         now = time.monotonic()
-        with self._lock:
-            entry = self._data.get(path)
-            if entry is None:
-                return None
-            if now > entry.expires_at or entry.mtime_ns != mtime_ns:
-                del self._data[path]
-                return None
-            self._data.move_to_end(path)
-            return entry.label
+        entry = self._data.get(path)
+        if entry is None:
+            return None
+        if now > entry.expires_at or entry.mtime_ns != mtime_ns:
+            del self._data[path]
+            return None
+        self._data.move_to_end(path)
+        return entry.label
 
     def set(
         self,
@@ -215,25 +198,22 @@ class _SizeCache:
     ) -> None:
         ttl = self._ttl_sec if ttl_sec is None else ttl_sec
         expires_at = time.monotonic() + ttl
-        with self._lock:
-            self._data[path] = CacheEntry(label=label, expires_at=expires_at, mtime_ns=mtime_ns)
-            self._data.move_to_end(path)
-            while len(self._data) > self._max_entries:
-                self._data.popitem(last=False)
+        self._data[path] = CacheEntry(label=label, expires_at=expires_at, mtime_ns=mtime_ns)
+        self._data.move_to_end(path)
+        while len(self._data) > self._max_entries:
+            self._data.popitem(last=False)
 
     def invalidate(self, path: str) -> None:
-        with self._lock:
-            self._data.pop(path, None)
+        self._data.pop(path, None)
 
     def invalidate_prefix(self, prefix: str) -> None:
         norm = os.path.normpath(prefix)
-        with self._lock:
-            keys = [
-                k for k in self._data
-                if k == norm or k.startswith(norm + "/")
-            ]
-            for k in keys:
-                del self._data[k]
+        keys = [
+            k for k in self._data
+            if k == norm or k.startswith(norm + "/")
+        ]
+        for k in keys:
+            del self._data[k]
 
 
 class FolderSizeExtension(
@@ -247,13 +227,11 @@ class FolderSizeExtension(
     def __init__(self) -> None:
         super().__init__()
         self._cache = _SizeCache()
-        self._executor = _PriorityWorkerPool(
-            max_workers=MAX_WORKERS,
-            thread_name_prefix="nautilus-folder-size",
-        )
-        self._lock = threading.Lock()
         self._in_flight: dict[str, list[Nautilus.FileInfo]] = {}
         self._manual_refresh_paths: set[str] = set()
+        self._pending: list[tuple[int, int, str, int, float]] = []
+        self._seq = itertools.count()
+        self._active_count = 0
 
     # -- ColumnProvider -----------------------------------------------------
 
@@ -303,34 +281,86 @@ class FolderSizeExtension(
 
         file_info.add_string_attribute(COLUMN_ATTRIBUTE, "…")
 
-        with self._lock:
-            waiters = self._in_flight.get(path)
-            if waiters is not None:
-                waiters.append(file_info)
-                return
-            self._in_flight[path] = [file_info]
-            is_manual = path in self._manual_refresh_paths
-            self._manual_refresh_paths.discard(path)
+        waiters = self._in_flight.get(path)
+        if waiters is not None:
+            waiters.append(file_info)
+            return
+
+        self._in_flight[path] = [file_info]
+        is_manual = path in self._manual_refresh_paths
+        self._manual_refresh_paths.discard(path)
 
         timeout_sec = MANUAL_TIMEOUT_SEC if is_manual else DEFAULT_TIMEOUT_SEC
         priority = get_task_priority(path, is_manual=is_manual)
-        self._executor.submit(priority, self._worker, path, mtime_ns, timeout_sec)
+        heapq.heappush(self._pending, (priority, next(self._seq), path, mtime_ns, timeout_sec))
+        self._start_next()
 
-    def _worker(self, path: str, mtime_ns: int, timeout_sec: float) -> None:
-        label = compute_folder_size_label(path, timeout_sec=timeout_sec)
+    def _start_next(self) -> None:
+        while self._active_count < MAX_WORKERS and self._pending:
+            _priority, _seq, path, mtime_ns, timeout_sec = heapq.heappop(self._pending)
+            self._launch_du(path, mtime_ns, timeout_sec)
+
+    def _launch_du(self, path: str, mtime_ns: int, timeout_sec: float) -> None:
+        cmd = build_du_command(path)
+        flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        try:
+            proc = Gio.Subprocess.new(cmd, flags)
+        except GLib.Error as exc:
+            LOG.debug("Failed to launch du for %s: %s", path, exc)
+            self._complete_path(path, mtime_ns, "—")
+            return
+
+        self._active_count += 1
+        cancellable = Gio.Cancellable()
+        state = _SubprocessState(path=path, mtime_ns=mtime_ns, cancellable=cancellable)
+
+        def _on_timeout() -> bool:
+            state.timed_out = True
+            state.timeout_id = 0
+            state.cancellable.cancel()
+            proc.force_exit()
+            return False
+
+        timeout_ms = max(1, int(timeout_sec * 1000))
+        state.timeout_id = GLib.timeout_add(timeout_ms, _on_timeout)
+        proc.communicate_async(None, cancellable, self._on_du_finished, state)
+
+    def _on_du_finished(
+        self,
+        proc: Gio.Subprocess,
+        result: Gio.AsyncResult,
+        state: _SubprocessState,
+    ) -> None:
+        if state.timeout_id:
+            GLib.source_remove(state.timeout_id)
+            state.timeout_id = 0
+
+        try:
+            _ok, stdout_bytes, _stderr_bytes = proc.communicate_finish(result)
+            if state.timed_out:
+                label = TIMEOUT_LABEL
+            else:
+                stdout = stdout_bytes.get_data() if stdout_bytes is not None else b""
+                returncode = proc.get_exit_status() if proc.get_if_exited() else -1
+                label = parse_du_output(stdout or b"", returncode)
+        except GLib.Error as exc:
+            if state.timed_out or exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                label = TIMEOUT_LABEL
+            else:
+                LOG.debug("du communication failed for %s: %s", state.path, exc)
+                label = "—"
+        finally:
+            self._active_count = max(0, self._active_count - 1)
+
+        self._complete_path(state.path, state.mtime_ns, label)
+        self._start_next()
+
+    def _complete_path(self, path: str, mtime_ns: int, label: str) -> None:
         ttl_sec = TIMEOUT_CACHE_TTL_SEC if label == TIMEOUT_LABEL else CACHE_TTL_SEC
         self._cache.set(path, label, mtime_ns, ttl_sec=ttl_sec)
-
-        with self._lock:
-            waiters = self._in_flight.pop(path, [])
-
-        if waiters:
-            GLib.idle_add(self._notify_on_main_thread, waiters)
-
-    def _notify_on_main_thread(self, waiters: list[Nautilus.FileInfo]) -> bool:
+        waiters = self._in_flight.pop(path, [])
         for file_info in waiters:
             file_info.invalidate_extension_info()
-        return False
 
     # -- MenuProvider -------------------------------------------------------
 
@@ -373,8 +403,7 @@ class FolderSizeExtension(
             path = location.get_path() if location is not None else None
             if path:
                 self._cache.invalidate(path)
-                with self._lock:
-                    self._manual_refresh_paths.add(path)
+                self._manual_refresh_paths.add(path)
             file_info.invalidate_extension_info()
 
     def _on_refresh_background(

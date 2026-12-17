@@ -93,6 +93,34 @@ class TestExtensionInstantiation(unittest.TestCase):
         self.assertEqual(cols[0].get_property("attribute"), nfs.COLUMN_ATTRIBUTE)
         self.assertEqual(cols[0].get_property("label"), nfs.COLUMN_LABEL)
 
+    def test_async_gio_subprocess_populates_cache(self) -> None:
+        from gi.repository import GLib
+
+        ext = nfs.FolderSizeExtension()
+        loop = GLib.MainLoop()
+        invalidated: list[bool] = []
+
+        class _FakeFileInfo:
+            def invalidate_extension_info(self) -> None:
+                invalidated.append(True)
+                loop.quit()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fpath = os.path.join(tmp, "data.bin")
+            with open(fpath, "wb") as fh:
+                fh.write(b"X" * 32_000)
+            mtime_ns = os.stat(tmp).st_mtime_ns
+            ext._in_flight[tmp] = [_FakeFileInfo()]  # type: ignore[list-item]
+            ext._launch_du(tmp, mtime_ns, timeout_sec=5.0)
+            GLib.timeout_add(5000, loop.quit)
+            loop.run()
+
+            self.assertEqual(invalidated, [True])
+            cached = ext._cache.get(tmp, mtime_ns)
+            self.assertIsNotNone(cached)
+            assert cached is not None
+            self.assertIn("KB", cached)
+
 
 if __name__ == "__main__":
     unittest.main()
